@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Find and re-open Claude Code sessions, whatever directory they started in.
+
+  claude-picker                fzf picker, resumes the pick
+  claude-picker list [--json]  index, newest first
+  claude-picker preview ID     tail of the conversation
+  claude-picker resume ID      cd to the session's directory, claude --resume
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PROJECTS = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "claude-picker.json"
+CACHE_VERSION = 1
+CWD_RE = re.compile(r'"cwd":("(?:[^"\\]|\\.)*")')
+TITLE_KEYS = ("customTitle", "agentName", "aiTitle")  # most deliberate first
+
+
+def text_of(record):
+    content = record.get("message", {}).get("content", "")
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
+    return content.strip()
+
+
+def human_prompt(record):
+    if record.get("type") != "user" or record.get("isMeta") or record.get("isSidechain"):
+        return ""
+    if record.get("origin", {}).get("kind", "human") != "human":
+        return ""
+    text = text_of(record)
+    # hook output, slash-command wrappers and interrupts are stored as user turns
+    return "" if text.startswith(("<", "[Request interrupted")) else text
+
+
+def parse(path):
+    """One pass over a transcript. Only lines that can matter are JSON-decoded:
+    tool results make up most of the bytes and are skipped on a substring test."""
+    titles, prompts, cwd, first_cwd = {}, [], None, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if cwd is None and (m := CWD_RE.search(line)):
+                seen = json.loads(m.group(1))
+                first_cwd = first_cwd or seen
+                # the transcript lives under the launch directory, and resume
+                # only finds it from there; a later `cd` shows up as another cwd
+                if re.sub(r"[^a-zA-Z0-9]", "-", seen) == path.parent.name:
+                    cwd = seen
+            if '"type":"user"' in line and '"tool_result"' not in line:
+                try:
+                    prompt = human_prompt(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+                if prompt:
+                    prompts.append(" ".join(prompt.split())[:300])
+            elif "itle\"" in line or '"agentName"' in line:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                for key in TITLE_KEYS:
+                    if record.get(key):
+                        titles[key] = record[key]
+    if not prompts:
+        return None  # headless/sdk run, nothing a human would look for
+    title = next((titles[k] for k in TITLE_KEYS if k in titles), prompts[0][:80])
+    return {"id": path.stem, "cwd": cwd or first_cwd or "", "title": title, "prompts": prompts}
+
+
+def index():
+    try:
+        cache = json.loads(CACHE.read_text())
+        assert cache.pop("version") == CACHE_VERSION
+    except (OSError, ValueError, AssertionError, KeyError):
+        cache = {}
+    fresh, sessions = {}, []
+    for path in PROJECTS.glob("*/*.jsonl"):
+        st = path.stat()
+        stamp = [st.st_mtime, st.st_size]
+        entry = cache.get(str(path))
+        if not entry or entry["stamp"] != stamp:
+            entry = {"stamp": stamp, "session": parse(path)}
+        fresh[str(path)] = entry
+        if entry["session"]:
+            sessions.append({**entry["session"], "mtime": st.st_mtime})
+    if fresh != cache:
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"version": CACHE_VERSION, **fresh}))
+        tmp.replace(CACHE)
+    return sorted(sessions, key=lambda s: -s["mtime"])
+
+
+def age(mtime):
+    seconds = time.time() - mtime
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit}"
+    return "now"
+
+
+def short(cwd):
+    home = str(Path.home())
+    return "~" + cwd[len(home):] if cwd.startswith(home) else cwd
+
+
+def where(session):
+    gone = "" if os.path.isdir(session["cwd"]) else " (dir gone)"
+    return f"{short(session['cwd'])}{gone}"
+
+
+def find(session_id):
+    paths = list(PROJECTS.glob(f"*/{session_id}.jsonl"))
+    if not paths:
+        sys.exit(f"no session {session_id}")
+    return paths[0]
+
+
+def preview(session_id, turns=8, tail_bytes=400_000):
+    path = find(session_id)
+    session = parse(path) or {"title": "", "cwd": ""}
+    print(f"{session['title']}\n{where(session)}  ·  {age(path.stat().st_mtime)} ago\n")
+    with open(path, "rb") as f:
+        f.seek(max(0, path.stat().st_size - tail_bytes))
+        lines = f.read().decode("utf-8", errors="replace").splitlines()
+    out = []
+    for line in reversed(lines):
+        if '"tool_result"' in line or not ('"type":"user"' in line or '"type":"assistant"' in line):
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # first line of the tail window is usually cut in half
+        if record.get("isSidechain"):
+            continue
+        text = human_prompt(record) if record.get("type") == "user" else text_of(record)
+        if text:
+            who = "you" if record["type"] == "user" else "claude"
+            out.append(f"── {who} ──\n{text[:1500]}\n")
+            if len(out) == turns:
+                break
+    print("\n".join(reversed(out)))
+
+
+def resume(session_id):
+    session = parse(find(session_id))
+    if not session or not os.path.isdir(session["cwd"]):
+        print(f"directory is gone: {session and session['cwd']}")
+        input("enter to close ")  # keep the terminal walker spawned on screen
+        sys.exit(1)
+    os.chdir(session["cwd"])
+    os.execvp("claude", ["claude", "--resume", session_id])
+
+
+def pick():
+    rows = "\n".join(
+        "\t".join([s["id"], f"{age(s['mtime']):>4}", where(s), s["title"], " ¦ ".join(reversed(s["prompts"]))])
+        for s in index()
+    )
+    me = os.path.realpath(sys.argv[0])
+    fzf = subprocess.run(
+        ["fzf", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--exact", "--tiebreak=index",
+         "--preview", f"{me} preview {{1}}", "--preview-window=right,50%,wrap,follow"],
+        input=rows, text=True, stdout=subprocess.PIPE,
+    )
+    if fzf.returncode == 0:
+        resume(fzf.stdout.split("\t", 1)[0])
+
+
+def selftest():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "-home-max-some-dir" / "abc.jsonl"
+        path.parent.mkdir()
+        user = {"type": "user", "cwd": "/home/max/elsewhere", "message": {"content": "fix the flaky test"}}
+        records = [
+            {"type": "mode"},
+            {"type": "user", "cwd": "/home/max/elsewhere", "isMeta": True, "message": {"content": "meta"}},
+            user,
+            {"type": "user", "cwd": "/home/max/some.dir",
+             "message": {"content": [{"type": "tool_result", "content": '"type":"user"'}]}},
+            {"type": "user", "message": {"content": "<command-name>/clear</command-name>"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}},
+            {"type": "ai-title", "aiTitle": "Flaky test fix"},
+        ]
+        # compact separators, as Claude Code writes them: the line prefilter keys on that
+        path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+        session = parse(path)
+        assert session["title"] == "Flaky test fix", session
+        assert session["prompts"] == ["fix the flaky test"], session
+        assert session["cwd"] == "/home/max/some.dir", session  # the one matching the project dir
+        path.write_text(json.dumps({"type": "mode"}) + "\n")
+        assert parse(path) is None
+    print("ok")
+
+
+def main(argv):
+    match argv:
+        case []:
+            pick()
+        case ["list", *flags]:
+            sessions = index()
+            if "--json" in flags:
+                json.dump([{
+                    "id": s["id"], "title": s["title"],
+                    "subtext": f"{where(s)}  ·  {age(s['mtime'])}  ·  {s['prompts'][-1][:120]}",
+                } for s in sessions], sys.stdout)
+            else:
+                for s in sessions:
+                    print(f"{s['id']}  {age(s['mtime']):>4}  {where(s)}  {s['title']}")
+        case ["preview", session_id]:
+            preview(session_id)
+        case ["resume", session_id]:
+            resume(session_id)
+        case ["selftest"]:
+            selftest()
+        case _:
+            sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
